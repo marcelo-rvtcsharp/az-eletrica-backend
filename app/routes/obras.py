@@ -108,6 +108,7 @@ def deletar(id: int, db: Session = Depends(get_db), _=Depends(get_usuario_atual)
     # Apaga os itens de apontamento que referenciam esta obra
     itens = db.query(ApontamentoItem).filter(ApontamentoItem.obra_id == id).all()
     apontamento_ids = {i.apontamento_id for i in itens}
+    dias_afetados = {d for (d,) in db.query(Apontamento.data).filter(Apontamento.id.in_(apontamento_ids)).all()} if apontamento_ids else set()
     for i in itens:
         db.delete(i)
     db.flush()
@@ -123,6 +124,8 @@ def deletar(id: int, db: Session = Depends(get_db), _=Depends(get_usuario_atual)
     devolver_ao_deposito(db, o)
     db.delete(o)
     db.commit()
+    from app.routes.despesas import recalcular_alimentacao_seguro
+    recalcular_alimentacao_seguro(db, dias_afetados)
     return {"ok": True}
 
 

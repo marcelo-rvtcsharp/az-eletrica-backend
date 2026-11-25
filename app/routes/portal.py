@@ -18,6 +18,7 @@ from app.auth import exigir_diarista
 from app.models import Apontamento, ApontamentoItem, Eletricista, EquipeMembro, Obra, Usuario, get_db
 from app.routes import ferramentas as ferr
 from app.routes.notificacoes import notificar_admins
+from app.routes.despesas import recalcular_alimentacao_seguro
 
 router = APIRouter(prefix="/portal", tags=["portal do diarista"])
 FORTALEZA = timezone(timedelta(hours=-3))
@@ -217,6 +218,7 @@ def apontar(data: ApontarSchema, db: Session = Depends(get_db), u: Usuario = Dep
                                    valor=round(diaria * o.fracao + (v_he if k == 0 else 0), 2)))
         resultado.append((apto.id, pessoa, permitidos))
     db.commit()
+    recalcular_alimentacao_seguro(db, [data.data])
 
     dia_txt = f"{DIAS_SEMANA[data.data.weekday()]} {data.data.strftime('%d/%m')}"
     locais = " + ".join(obras[o.obra_id].nome + (" (½)" if o.fracao == 0.5 else "") for o in data.obras)
@@ -257,6 +259,7 @@ def desfazer(dia: date, eletricista_id: Optional[int] = None, db: Session = Depe
         raise HTTPException(403, "Esse dia não pode mais ser apagado por aqui. Fale com o escritório.")
     db.delete(a)
     db.commit()
+    recalcular_alimentacao_seguro(db, [dia])
     notificar_admins(db, f"Diária apagada · {e.nome}", f"{dia.strftime('%d/%m')} foi removida pelo funcionário",
                      tipo="diaria", link="apontamentos")
     return {"ok": True}

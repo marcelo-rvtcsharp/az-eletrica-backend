@@ -5,6 +5,7 @@ from typing import List, Optional
 from datetime import date, datetime
 from app.models import Apontamento, ApontamentoItem, ApontamentoAdicional, Eletricista, Obra, get_db
 from app.auth import get_usuario_atual, Usuario
+from app.routes.despesas import recalcular_alimentacao_seguro
 
 router = APIRouter(prefix="/apontamentos", tags=["apontamentos"])
 
@@ -154,6 +155,7 @@ def criar(
         ))
 
     db.commit()
+    recalcular_alimentacao_seguro(db, [data.data])
     return serializar(_carregar(db, apto.id))
 
 
@@ -170,8 +172,10 @@ def deletar(id: int, db: Session = Depends(get_db), _=Depends(get_usuario_atual)
     a = db.query(Apontamento).filter(Apontamento.id == id).first()
     if not a:
         raise HTTPException(404, "Apontamento não encontrado")
+    dia = a.data
     db.delete(a)
     db.commit()
+    recalcular_alimentacao_seguro(db, [dia])
     return {"ok": True}
 
 

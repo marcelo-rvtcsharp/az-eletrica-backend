@@ -14,7 +14,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.auth import get_usuario_atual
-from app.models import Apontamento, Despesa, Eletricista, Obra, get_db
+from app.models import Apontamento, Config, Despesa, Eletricista, Obra, get_db
 
 router = APIRouter(prefix="/despesas", tags=["despesas"])
 
@@ -126,6 +126,80 @@ def excluir(id: int, db: Session = Depends(get_db), _=Depends(get_usuario_atual)
     return {"ok": True}
 
 
+# ── Alimentação automática: configuração + recálculo por dia ───────────────
+def config_alimentacao(db: Session) -> dict:
+    def g(k):
+        c = db.get(Config, k)
+        return c.valor if c else None
+    valor = g("alim_valor")
+    if valor is None:   # primeira vez: usa o valor do último cálculo feito
+        ult = (db.query(Despesa).filter(Despesa.categoria == "alimentacao", Despesa.automatica == True,  # noqa: E712
+                                        Despesa.pessoas > 0).order_by(Despesa.data.desc()).first())
+        valor = round(ult.valor / ult.pessoas, 2) if ult else 20.0
+    return {"automatica": g("alim_auto") != "0", "valor_pessoa": float(valor),
+            "incluir_mensalistas": g("alim_mensalistas") != "0"}
+
+
+def recalcular_alimentacao_dias(db: Session, dias) -> None:
+    """Chamado sempre que uma diária é lançada, corrigida ou apagada.
+    Refaz a alimentação automática só desses dias; dia lançado/editado à mão não é tocado."""
+    dias = {d for d in dias if d}
+    if not dias:
+        return
+    cfg = config_alimentacao(db)
+    if not cfg["automatica"]:
+        return
+    mensalistas = set()
+    if cfg["incluir_mensalistas"]:
+        mensalistas = {e.id for e in db.query(Eletricista).filter(
+            Eletricista.tipo_contrato == "Mensalista", Eletricista.status == "Ativo").all()}
+    for dia in dias:
+        manual = db.query(Despesa.id).filter(Despesa.categoria == "alimentacao", Despesa.data == dia,
+                                             Despesa.automatica == False).first()  # noqa: E712
+        if manual:
+            continue
+        db.query(Despesa).filter(Despesa.categoria == "alimentacao", Despesa.data == dia,
+                                 Despesa.automatica == True).delete(synchronize_session=False)  # noqa: E712
+        quem = {e for (e,) in db.query(Apontamento.eletricista_id).filter(Apontamento.data == dia).distinct().all()}
+        if not quem:
+            continue
+        n = len(quem | mensalistas)
+        db.add(Despesa(data=dia, categoria="alimentacao", valor=round(n * cfg["valor_pessoa"], 2), pessoas=n,
+                       descricao=f"{n} pessoa(s) × R$ " + f"{cfg['valor_pessoa']:.2f}".replace(".", ","),
+                       automatica=True))
+    db.commit()
+
+
+def recalcular_alimentacao_seguro(db: Session, dias) -> None:
+    """Versão que nunca atrapalha o lançamento da diária se algo der errado."""
+    try:
+        recalcular_alimentacao_dias(db, dias)
+    except Exception:
+        db.rollback()
+
+
+@router.get("/alimentacao/config")
+def ver_config(db: Session = Depends(get_db), _=Depends(get_usuario_atual)):
+    return config_alimentacao(db)
+
+
+class ConfigAlimentacao(BaseModel):
+    automatica: bool = True
+    valor_pessoa: float = 20.0
+    incluir_mensalistas: bool = True
+
+
+@router.put("/alimentacao/config")
+def salvar_config(data: ConfigAlimentacao, db: Session = Depends(get_db), _=Depends(get_usuario_atual)):
+    if data.valor_pessoa <= 0:
+        raise HTTPException(400, "Informe o valor por pessoa")
+    db.merge(Config(chave="alim_auto", valor="1" if data.automatica else "0"))
+    db.merge(Config(chave="alim_valor", valor=f"{data.valor_pessoa:.2f}"))
+    db.merge(Config(chave="alim_mensalistas", valor="1" if data.incluir_mensalistas else "0"))
+    db.commit()
+    return config_alimentacao(db)
+
+
 class CalculoAlimentacao(BaseModel):
     ano: int
     mes: int
@@ -139,6 +213,9 @@ def calcular_alimentacao(data: CalculoAlimentacao, db: Session = Depends(get_db)
     Substitui só os dias calculados automaticamente; dias lançados/editados à mão ficam."""
     if not 1 <= data.mes <= 12 or data.valor_pessoa <= 0:
         raise HTTPException(400, "Mês ou valor por pessoa inválido")
+    # o valor usado vira o padrão do cálculo automático
+    db.merge(Config(chave="alim_valor", valor=f"{data.valor_pessoa:.2f}"))
+    db.merge(Config(chave="alim_mensalistas", valor="1" if data.incluir_mensalistas else "0"))
     ini, fim = _intervalo(data.ano, data.mes)
 
     pessoas_dia = {}

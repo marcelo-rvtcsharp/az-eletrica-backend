@@ -86,6 +86,7 @@ def deletar(id: int, db: Session = Depends(get_db), _=Depends(get_usuario_atual)
     # Apaga os apontamentos (cabeçalho) deste eletricista — itens e
     # adicionais são removidos em cascata automaticamente
     apontamentos = db.query(Apontamento).filter(Apontamento.eletricista_id == id).all()
+    dias_afetados = {a.data for a in apontamentos}
     for a in apontamentos:
         db.delete(a)
     db.flush()
@@ -99,4 +100,6 @@ def deletar(id: int, db: Session = Depends(get_db), _=Depends(get_usuario_atual)
     db.query(Usuario).filter(Usuario.eletricista_id == id, Usuario.perfil == "diarista").delete()
     db.delete(e)
     db.commit()
+    from app.routes.despesas import recalcular_alimentacao_seguro
+    recalcular_alimentacao_seguro(db, dias_afetados)
     return {"ok": True}
