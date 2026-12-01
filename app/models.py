@@ -331,3 +331,22 @@ def migrar_colunas(engine):
         if "salario_fixo" not in cols:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE eletricistas ADD COLUMN salario_fixo FLOAT DEFAULT 0"))
+
+    # Um apontamento por funcionário por dia: remove duplicados (fica o mais
+    # recente, que é a última correção) e cria o índice único que impede novos.
+    if "apontamentos" in insp.get_table_names():
+        idx = {i["name"] for i in insp.get_indexes("apontamentos")}
+        if "uq_apontamento_eletricista_dia" not in idx:
+            dup = ("SELECT a.id FROM apontamentos a JOIN apontamentos b "
+                   "ON a.eletricista_id = b.eletricista_id AND a.data = b.data AND a.id < b.id")
+            with engine.begin() as conn:
+                ids = [r[0] for r in conn.execute(text(dup))]
+                if ids:
+                    lista = ",".join(str(int(i)) for i in set(ids))
+                    for t in ("apontamento_itens", "apontamento_adicionais"):
+                        if t in insp.get_table_names():
+                            conn.execute(text(f"DELETE FROM {t} WHERE apontamento_id IN ({lista})"))
+                    conn.execute(text(f"DELETE FROM apontamentos WHERE id IN ({lista})"))
+                    print(f"[migracao] {len(set(ids))} apontamento(s) duplicado(s) removido(s): {lista}")
+                conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_apontamento_eletricista_dia "
+                                  "ON apontamentos (eletricista_id, data)"))

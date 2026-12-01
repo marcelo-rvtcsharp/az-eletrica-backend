@@ -15,7 +15,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from app.auth import get_usuario_atual
-from app.models import Apontamento, ApontamentoItem, Comprovante, Eletricista, get_db
+from app.models import Apontamento, ApontamentoItem, Comprovante, Eletricista, LancamentoFinanceiro, get_db
 
 router = APIRouter(tags=["pagamentos"])
 
@@ -107,6 +107,7 @@ def _ascii(s: str) -> str:
 # ── Resumo do mês (dados) ─────────────────────────────────────────────────
 _RE_HE_OBS = re.compile(r"(\d+(?:[.,]\d+)?)\s*h\s*extra\s*\(R\$\s*([\d.,]+)\)", re.I)
 _RE_HORAS = re.compile(r"(\d+(?:[.,]\d+)?)\s*h", re.I)
+_ROT_AD = {"sabado_feriado": "Sábado / Feriado", "semana_pesada": "Semana pesada", "outro": "Adicional"}
 
 
 def _num(s: str) -> float:
@@ -150,8 +151,11 @@ def resumo_mes(db: Session, eid: int, ano: int, mes: int) -> dict:
         itens = [{"obra": (i.obra.nome if i.obra else "?"), "valor": i.valor} for i in a.itens]
         total_itens = sum(i["valor"] for i in itens)
         diarias = round((total_itens - he_v_planilha) / e.valor_diaria, 2) if e.valor_diaria else None
+        lista_ad = [{"rotulo": (ad.descricao or "").strip() or _ROT_AD.get(ad.tipo, "Adicional"), "valor": ad.valor}
+                    for ad in a.adicionais if ad.tipo != "hora_extra"]
         dias.append({"data": a.data, "itens": itens, "diarias": diarias, "he_horas": round(he_h, 2),
-                     "he_valor": round(he_v, 2), "adicionais": round(adicionais, 2),
+                     "he_valor": round(he_v, 2), "he_planilha": round(he_v_planilha, 2),
+                     "adicionais": round(adicionais, 2), "lista_adicionais": lista_ad,
                      "total": round(total_itens + sum(x.valor for x in a.adicionais), 2),
                      "observacao": a.observacao})
 
@@ -160,7 +164,11 @@ def resumo_mes(db: Session, eid: int, ano: int, mes: int) -> dict:
     linha = next((l for l in f["linhas"] if l["eletricista_id"] == eid), None)
     comps = (db.query(Comprovante).filter(Comprovante.eletricista_id == eid, Comprovante.ano == ano,
                                           Comprovante.mes == mes).order_by(Comprovante.criado_em).all())
-    return {"func": e, "ano": ano, "mes": mes, "dias": dias, "folha": linha, "comprovantes": comps}
+    avulsos = [{"rotulo": (l.descricao or "").strip() or "Outros adicionais", "valor": l.valor}
+               for l in db.query(LancamentoFinanceiro).filter(
+                   LancamentoFinanceiro.eletricista_id == eid, LancamentoFinanceiro.tipo == "adicional",
+                   LancamentoFinanceiro.data >= ini, LancamentoFinanceiro.data < fim).order_by(LancamentoFinanceiro.data).all()]
+    return {"func": e, "ano": ano, "mes": mes, "dias": dias, "folha": linha, "comprovantes": comps, "avulsos": avulsos}
 
 
 # ── PDF ───────────────────────────────────────────────────────────────────
@@ -185,8 +193,7 @@ def gerar_pdf(r: dict) -> bytes:
     from reportlab.pdfbase.pdfmetrics import stringWidth
     from reportlab.pdfgen import canvas
 
-    from app import marca
-    AZUL, AMARELO, CINZA, LINHA = HexColor(marca.AZUL), HexColor(marca.AMARELO), HexColor("#6b7785"), HexColor("#dde3ea")
+    AZUL, AMARELO, CINZA, LINHA = HexColor("#1a3a5c"), HexColor("#f5a623"), HexColor("#6b7785"), HexColor("#dde3ea")
     CORES = ["#2563eb", "#f59e0b", "#10b981", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#84cc16", "#f97316", "#64748b"]
     W, H = A4
     M = 34
@@ -223,22 +230,14 @@ def gerar_pdf(r: dict) -> bytes:
     def cabecalho(pag):
         c.setFillColor(AZUL)
         c.rect(0, H - 64, W, 64, stroke=0, fill=1)
-        lh = 40
-        try:
-            c.drawImage(marca.LOGO_MARCA, M - 4, H - 54, width=lh * marca.LOGO_MARCA_PROP, height=lh, mask="auto")
-        except Exception:
-            c.setFillColor(AMARELO)
-            c.setFont("Helvetica-Bold", 22)
-            c.drawString(M, H - 40, "AZ")
-        x = M + lh * marca.LOGO_MARCA_PROP + 6
         c.setFillColor(AMARELO)
-        c.setFont("Helvetica-BoldOblique", 10)
-        c.drawString(x, H - 30, "ELÉTRICA")
+        c.setFont("Helvetica-Bold", 22)
+        c.drawString(M, H - 40, "AZ")
+        c.setFont("Helvetica", 12)
+        c.drawString(M + 34, H - 40, "Elétrica")
         c.setFillColor(white)
         c.setFont("Helvetica", 9)
-        c.drawString(x, H - 44, "Resumo mensal de diárias e pagamento")
-        c.setFont("Helvetica-Oblique", 7.5)
-        c.drawString(x, H - 55, marca.SLOGAN)
+        c.drawString(M, H - 55, "Resumo mensal de diárias e pagamento")
         c.setFont("Helvetica-Bold", 14)
         c.drawRightString(W - M, H - 38, f"{MESES[mes - 1]} de {ano}")
         c.setFont("Helvetica", 9)
@@ -469,35 +468,57 @@ def gerar_pdf(r: dict) -> bytes:
     y -= 30
 
     # Pagamento
-    if y < 150:
+    if y < 230:
         y = nova_pagina()
     c.setFillColor(AZUL)
     c.setFont("Helvetica-Bold", 10)
     c.drawString(M, y, "PAGAMENTO")
     y -= 6
+    # linhas: (rótulo, detalhe, valor ou None, sinal)
     linhas_pg = []
     if fl:
+        he_pl = sum(d.get("he_planilha", 0) for d in dias)
+        he_ad = he_v - he_pl
+        linhas_pg.append(("Dias trabalhados", str(len(dias)), None, ""))
         if e.tipo_contrato == "Mensalista":
-            linhas_pg.append(("Salário fixo", fl.get("salario_fixo", 0), ""))
+            linhas_pg.append(("Salário fixo", "", fl.get("salario_fixo", 0), ""))
+            if he_ad:
+                linhas_pg.append(("Horas extras", "", he_ad, "+"))
         else:
-            linhas_pg.append(("Diárias e horas extras", fl.get("valor_diarias", 0), ""))
-        if fl.get("adicionais"):
-            linhas_pg.append(("Adicionais", fl["adicionais"], "+"))
+            linhas_pg.append(("Diárias", _qtd(tot_diarias), fl.get("valor_diarias", 0) - he_pl, ""))
+            if he_v:
+                linhas_pg.append(("Horas extras", f"{_qtd(he_h)} h" if he_h else "", he_v, "+"))
+        # adicionais do dia (feriado, semana pesada...) agrupados pelo nome, com as datas
+        grupos = {}
+        for d in dias:
+            for x in d.get("lista_adicionais", []):
+                g = grupos.setdefault(x["rotulo"], [0.0, []])
+                g[0] += x["valor"]; g[1].append(d["data"].strftime("%d/%m"))
+        for rot, (v, datas) in grupos.items():
+            linhas_pg.append((rot, ", ".join(datas[:4]) + ("…" if len(datas) > 4 else ""), v, "+"))
+        for x in r.get("avulsos", []):
+            linhas_pg.append((x["rotulo"], "", x["valor"], "+"))
         if fl.get("adiantamentos"):
-            linhas_pg.append(("Adiantamentos", fl["adiantamentos"], "-"))
+            linhas_pg.append(("Adiantamentos", "", fl["adiantamentos"], "-"))
         if fl.get("descontos"):
-            linhas_pg.append(("Descontos", fl["descontos"], "-"))
+            linhas_pg.append(("Descontos", "", fl["descontos"], "-"))
         if fl.get("parcelas"):
             det = ", ".join(x.split(":")[0] for x in fl.get("parcelas_detalhe", []))
-            linhas_pg.append((f"Parcela de empréstimo ({det})" if det else "Parcelas", fl["parcelas"], "-"))
+            linhas_pg.append((f"Parcela de empréstimo ({det})" if det else "Parcelas", "", fl["parcelas"], "-"))
     bx_w = (W - 2 * M) * 0.55
-    for rot, val, sinal in linhas_pg:
+    for rot, det, val, sinal in linhas_pg:
         y -= 14
         c.setFillColor(HexColor("#334155"))
         c.setFont("Helvetica", 9)
-        c.drawString(M, y, rot)
-        c.setFillColor(HexColor("#b91c1c") if sinal == "-" else HexColor("#1a1a2e"))
-        c.drawRightString(M + bx_w, y, ("− " if sinal == "-" else "+ " if sinal == "+" else "") + _brl(val))
+        c.drawString(M, y, corta(rot, "Helvetica", 9, bx_w * 0.42))
+        if det:
+            c.setFillColor(CINZA)
+            c.setFont("Helvetica-Bold" if val is None else "Helvetica", 9)
+            c.drawString(M + bx_w * 0.45, y, corta(det, "Helvetica", 9, bx_w * 0.27))
+        if val is not None:
+            c.setFont("Helvetica", 9)
+            c.setFillColor(HexColor("#b91c1c") if sinal == "-" else HexColor("#1a1a2e"))
+            c.drawRightString(M + bx_w, y, ("− " if sinal == "-" else "+ " if sinal == "+" else "") + _brl(val))
     y -= 8
     c.setFillColor(AZUL)
     c.roundRect(M, y - 26, bx_w, 24, 5, stroke=0, fill=1)

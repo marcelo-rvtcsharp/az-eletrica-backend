@@ -7,6 +7,7 @@
 O diarista não vê obras/contratos, custos, outros funcionários, folha nem orçamentos.
 """
 import re
+from sqlalchemy.exc import IntegrityError
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional
 
@@ -217,7 +218,11 @@ def apontar(data: ApontarSchema, db: Session = Depends(get_db), u: Usuario = Dep
             db.add(ApontamentoItem(apontamento_id=apto.id, eletricista_id=pessoa.id, obra_id=o.obra_id,
                                    valor=round(diaria * o.fracao + (v_he if k == 0 else 0), 2)))
         resultado.append((apto.id, pessoa, permitidos))
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Essa diária acabou de ser salva. Atualize a tela para conferir.")
     recalcular_alimentacao_seguro(db, [data.data])
 
     dia_txt = f"{DIAS_SEMANA[data.data.weekday()]} {data.data.strftime('%d/%m')}"

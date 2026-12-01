@@ -1,3 +1,5 @@
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import StaleDataError
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session, joinedload
 from pydantic import BaseModel
@@ -118,43 +120,50 @@ def criar(
         raise HTTPException(400, "Adicione pelo menos uma obra")
 
     # Substitui apontamento existente para o mesmo eletricista/dia
-    existente = db.query(Apontamento).filter(
-        Apontamento.eletricista_id == data.eletricista_id,
-        Apontamento.data == data.data
-    ).first()
-    if existente:
-        db.delete(existente)
+    try:
+        for existente in db.query(Apontamento).filter(
+            Apontamento.eletricista_id == data.eletricista_id,
+            Apontamento.data == data.data
+        ).all():
+            db.delete(existente)
+        db.flush()
+
+        apto = Apontamento(
+            eletricista_id=data.eletricista_id,
+            data=data.data,
+            observacao=data.observacao,
+            criado_por=usuario.id,
+        )
+        db.add(apto)
+        db.flush()
+
+        # Obras do dia
+        for item in data.itens:
+            db.add(ApontamentoItem(
+                apontamento_id=apto.id,
+                eletricista_id=data.eletricista_id,
+                obra_id=item.obra_id,
+                valor=item.valor,
+            ))
+
+        # Adicionais do dia
+        for ad in (data.adicionais or []):
+            db.add(ApontamentoAdicional(
+                apontamento_id=apto.id,
+                eletricista_id=data.eletricista_id,
+                tipo=ad.tipo,
+                descricao=ad.descricao,
+                valor=ad.valor,
+            ))
         db.commit()
-
-    apto = Apontamento(
-        eletricista_id=data.eletricista_id,
-        data=data.data,
-        observacao=data.observacao,
-        criado_por=usuario.id,
-    )
-    db.add(apto)
-    db.flush()
-
-    # Obras do dia
-    for item in data.itens:
-        db.add(ApontamentoItem(
-            apontamento_id=apto.id,
-            eletricista_id=data.eletricista_id,
-            obra_id=item.obra_id,
-            valor=item.valor,
-        ))
-
-    # Adicionais do dia
-    for ad in (data.adicionais or []):
-        db.add(ApontamentoAdicional(
-            apontamento_id=apto.id,
-            eletricista_id=data.eletricista_id,
-            tipo=ad.tipo,
-            descricao=ad.descricao,
-            valor=ad.valor,
-        ))
-
-    db.commit()
+    except (IntegrityError, StaleDataError):
+        # dois salvamentos ao mesmo tempo (toque duplo): vale o que já gravou
+        db.rollback()
+        ja = db.query(Apontamento).filter(Apontamento.eletricista_id == data.eletricista_id,
+                                          Apontamento.data == data.data).first()
+        if not ja:
+            raise HTTPException(409, "Não foi possível salvar. Tente de novo.")
+        return serializar(_carregar(db, ja.id))
     recalcular_alimentacao_seguro(db, [data.data])
     return serializar(_carregar(db, apto.id))
 
