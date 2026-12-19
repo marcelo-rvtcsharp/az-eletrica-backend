@@ -37,6 +37,44 @@ class RegistroSchema(BaseModel):
     email: str
     senha: str
     cargo: Optional[str] = None
+    perfil: str = "admin"                  # admin (escritório) | diarista (funcionário de campo)
+    funcao: Optional[str] = None           # Eletricista, Ajudante...
+    valor_diaria: Optional[float] = None
+    eletricista_id: Optional[int] = None   # ligar a um funcionário já cadastrado
+
+
+def _ligar_funcionario(db: Session, u: Usuario, nome: str, funcao: Optional[str],
+                       valor_diaria: Optional[float], eletricista_id: Optional[int]):
+    """Perfil de campo: liga o login a um funcionário (cria se não existir) e acerta função e diária."""
+    e = None
+    if eletricista_id:
+        e = db.get(Eletricista, eletricista_id)
+        if not e:
+            raise HTTPException(404, "Funcionário não encontrado")
+    elif u.eletricista_id:
+        e = db.get(Eletricista, u.eletricista_id)
+    outro = db.query(Usuario).filter(Usuario.eletricista_id == (e.id if e else -1), Usuario.id != (u.id or -1)).first()
+    if e and outro:
+        raise HTTPException(400, f"{e.nome} já tem o acesso {outro.email}")
+    if valor_diaria is not None and valor_diaria < 0:
+        raise HTTPException(400, "Valor da diária inválido")
+    if not e:
+        if not valor_diaria:
+            raise HTTPException(400, "Informe o valor da diária")
+        e = Eletricista(nome=nome.upper(), funcao=(funcao or "Eletricista"), valor_diaria=valor_diaria,
+                        tipo_contrato="Diarista", status="Ativo")
+        db.add(e)
+        db.flush()
+    else:
+        if funcao:
+            e.funcao = funcao
+        if valor_diaria:
+            e.valor_diaria = valor_diaria
+        e.status = "Ativo"
+    u.eletricista_id = e.id
+    u.perfil = "diarista"
+    u.cargo = e.funcao or u.cargo
+    return e
 
 
 @router.post("/registro")
@@ -57,7 +95,12 @@ def registrar(
     if db.query(Usuario).filter(Usuario.email.ilike(email)).first():
         raise HTTPException(400, "Email já cadastrado")
     usuario = Usuario(nome=data.nome.strip(), email=email, senha_hash=hash_senha(data.senha),
-                      cargo=(data.cargo or "").strip() or None, perfil="admin")
+                      cargo=(data.cargo or "").strip() or None, perfil="admin",
+                      senha_padrao=(data.senha == SENHA_PADRAO))
+    if data.perfil == "diarista":
+        if db.query(Usuario).count() == 0:
+            raise HTTPException(400, "O primeiro usuário precisa ser do escritório")
+        _ligar_funcionario(db, usuario, data.nome.strip(), data.funcao, data.valor_diaria, data.eletricista_id)
     db.add(usuario)
     db.commit()
     db.refresh(usuario)
@@ -84,7 +127,8 @@ def me(usuario: Usuario = Depends(get_usuario_atual)):
 # ── Gestão de usuários (todos os usuários têm acesso completo) ─────────────
 @router.get("/usuarios")
 def listar_usuarios(db: Session = Depends(get_db), _=Depends(exigir_admin)):
-    nomes = dict(db.query(Eletricista.id, Eletricista.nome).all())
+    elets = {e.id: e for e in db.query(Eletricista).all()}
+    nomes = {i: e.nome for i, e in elets.items()}
     equipes = {}
     for m in db.query(EquipeMembro).all():
         equipes.setdefault(m.usuario_id, []).append(m.eletricista_id)
@@ -92,6 +136,9 @@ def listar_usuarios(db: Session = Depends(get_db), _=Depends(exigir_admin)):
     for u in db.query(Usuario).order_by(Usuario.nome).all():
         d = _ser(u)
         d["eletricista_nome"] = nomes.get(u.eletricista_id)
+        el = elets.get(u.eletricista_id)
+        d["funcao"] = el.funcao if el else None
+        d["valor_diaria"] = el.valor_diaria if el else None
         d["equipe"] = sorted(equipes.get(u.id, []), key=lambda i: nomes.get(i, ""))
         d["equipe_nomes"] = [nomes.get(i, "?") for i in d["equipe"]]
         out.append(d)
@@ -176,6 +223,10 @@ class UsuarioUpdate(BaseModel):
     cargo: Optional[str] = None
     ativo: bool = True
     nova_senha: Optional[str] = None
+    perfil: Optional[str] = None           # None = não muda
+    funcao: Optional[str] = None
+    valor_diaria: Optional[float] = None
+    eletricista_id: Optional[int] = None
 
 
 @router.put("/usuarios/{id}")
@@ -201,6 +252,17 @@ def editar_usuario(id: int, data: UsuarioUpdate, db: Session = Depends(get_db),
         u.senha_hash = hash_senha(data.nova_senha)
         u.senha_padrao = (data.nova_senha == SENHA_PADRAO)
     u.nome, u.email, u.cargo, u.ativo = data.nome.strip(), email, (data.cargo or "").strip() or None, data.ativo
+    perfil = data.perfil or u.perfil or "admin"
+    if perfil == "diarista":
+        if u.id == atual.id:
+            raise HTTPException(400, "Você não pode tirar o seu próprio acesso de escritório")
+        if (u.perfil or "admin") != "diarista" and db.query(Usuario).filter(
+                Usuario.ativo == True, Usuario.id != id, Usuario.perfil != "diarista").count() == 0:  # noqa: E712
+            raise HTTPException(400, "Precisa existir pelo menos um usuário do escritório")
+        _ligar_funcionario(db, u, u.nome, data.funcao, data.valor_diaria, data.eletricista_id)
+    elif perfil == "admin" and (u.perfil or "admin") == "diarista":
+        u.perfil = "admin"
+        db.query(EquipeMembro).filter(EquipeMembro.usuario_id == u.id).delete()
     db.commit()
     db.refresh(u)
     return _ser(u)
